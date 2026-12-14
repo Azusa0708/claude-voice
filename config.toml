@@ -1,0 +1,25 @@
+# 随时语音提问 Claude 的设置。改完重启程序生效。
+
+# 热键：按住说话，或轻按一次开始、再按一次结束。
+# 可用名字：ctrl_r, alt_r, shift_r, caps_lock, f1 … f12, scroll_lock, pause 等
+hotkey = "ctrl_r"
+cancel_key = "esc"        # 录音中按下取消
+hold_threshold = 0.35     # 按住超过这么多秒算“按住说话”，否则算“轻按切换”
+
+# 发到哪里
+#   "claude"：自动切到 Claude 桌面版，粘贴并发送
+#   "active"：直接输入到当前窗口（比如终端里的 Claude Code、浏览器里的 claude.ai）
+target = "claude"
+auto_send = true          # false：只粘贴不发送，方便你先改一改再按回车
+
+# 只在 target = "claude" 时有用
+new_chat_shortcut = ""    # 每次都开新对话：填 Claude 的新对话快捷键，比如 "ctrl+shift+o"
+click_composer = false    # 如果文字没进到输入框：改成 true，会先点一下输入框
+composer_position = [0.5, 0.9]  # 输入框在窗口里的相对位置（横向, 纵向），0~1
+claude_path = ""          # 找不到 Claude 时填 claude.exe 的完整路径
+
+# 语音识别（本地运行，不上传录音）
+whisper_model = "small"   # tiny / base / small / medium / large-v3：越大越准越慢
+whisper_device = "auto"   # auto / cpu / cuda
+language = ""             # 留空自动识别；只说中文填 "zh" 更快更稳
+initial_prompt = "以下是普通话的句子，使用简体中文和标点。"
