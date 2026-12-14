@@ -1,19 +1,24 @@
 """随时语音提问 Claude（配合 Claude 桌面客户端）
 
 在任何窗口里按住热键说话，松开后：
-  本地 Whisper 转文字 -> 自动切到 Claude 桌面版 -> 粘贴到输入框 -> 发送。
+  本地 Whisper 转文字 -> 自动切到 Claude 桌面版 -> （可选）开新对话 -> 粘贴并发送。
 用的是你自己的 Claude 订阅，不需要 API key。
 
-热键（默认，可在 config.toml 修改）：
+运行后在任务栏右下角有一个托盘图标：
+  灰色 = 等待中，红色 = 正在录音，橙色 = 正在识别，蓝色 = 正在发送。
+右键图标可以切换设置、设置开机自启、退出。
+
+热键（默认，可在 config.toml 或托盘菜单修改）：
   右 Ctrl   按住说话，松开发送；或轻按一次开始、再按一次结束
   Esc       录音中按下取消这次录音
-  在本窗口按 Ctrl+C 退出
 """
 
 from __future__ import annotations
 
 import os
 import queue
+import re
+import shutil
 import sys
 import threading
 import time
@@ -24,14 +29,35 @@ from pathlib import Path
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 os.environ.setdefault("HF_HUB_VERBOSITY", "error")
 
-import numpy as np
-import pyperclip
-import sounddevice as sd
-from pynput import keyboard
-
 HERE = Path(__file__).resolve().parent
+CONFIG_PATH = HERE / "config.toml"
+EXAMPLE_CONFIG_PATH = HERE / "config.example.toml"
+LOG_PATH = HERE / "claude-voice.log"
 SAMPLE_RATE = 16000
 IS_WIN = sys.platform == "win32"
+APP_NAME = "Claude 语音提问"
+
+
+def setup_output():
+    """用 pythonw 后台运行时没有控制台，把输出写到日志文件。"""
+    if sys.stdout is None or sys.stderr is None:
+        if LOG_PATH.exists() and LOG_PATH.stat().st_size > 1_000_000:
+            LOG_PATH.unlink()
+        log = open(LOG_PATH, "a", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stderr = log
+        print(f"\n===== 启动 {time.strftime('%Y-%m-%d %H:%M:%S')} =====")
+        return True
+    if IS_WIN:
+        sys.stdout.reconfigure(encoding="utf-8")
+    return False
+
+
+BACKGROUND = setup_output()
+
+import numpy as np  # noqa: E402
+import pyperclip  # noqa: E402
+import sounddevice as sd  # noqa: E402
+from pynput import keyboard  # noqa: E402
 
 DEFAULT_CONFIG = {
     "hotkey": "ctrl_r",
@@ -39,7 +65,9 @@ DEFAULT_CONFIG = {
     "hold_threshold": 0.35,
     "target": "claude",          # claude：发到 Claude 桌面版；active：输入到当前窗口
     "auto_send": True,
-    "new_chat_shortcut": "",     # 例如 "ctrl+shift+o"；留空则发到当前对话
+    "new_chat": True,            # 每次提问前先开一个新对话
+    "new_chat_keys": ["ctrl+1", "ctrl+n"],  # 先切到“对话”页，再新建对话
+    "new_chat_wait": 1.0,
     "click_composer": False,
     "composer_position": [0.5, 0.9],
     "claude_path": "",
@@ -50,13 +78,42 @@ DEFAULT_CONFIG = {
 }
 
 
+# ---------------------------------------------------------------- 设置文件
 def load_config() -> dict:
+    if not CONFIG_PATH.exists() and EXAMPLE_CONFIG_PATH.exists():
+        shutil.copy(EXAMPLE_CONFIG_PATH, CONFIG_PATH)
     cfg = dict(DEFAULT_CONFIG)
-    path = HERE / "config.toml"
-    if path.exists():
-        with open(path, "rb") as f:
+    if CONFIG_PATH.exists():
+        with open(CONFIG_PATH, "rb") as f:
             cfg.update(tomllib.load(f))
+    # 兼容旧版设置
+    if cfg.get("new_chat_shortcut"):
+        cfg["new_chat"] = True
+        cfg["new_chat_keys"] = [cfg["new_chat_shortcut"]]
     return cfg
+
+
+def _toml_value(v) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return str(v)
+    if isinstance(v, (list, tuple)):
+        return "[" + ", ".join(_toml_value(x) for x in v) + "]"
+    return '"' + str(v).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def save_config_value(key: str, value):
+    """改写 config.toml 里的一行（保留其他内容和注释）。"""
+    line = f"{key} = {_toml_value(value)}"
+    text = CONFIG_PATH.read_text(encoding="utf-8") if CONFIG_PATH.exists() else ""
+    pattern = re.compile(rf"^{re.escape(key)}\s*=.*?(\s+#.*)?$", re.M)
+    m = pattern.search(text)
+    if m:
+        text = text[: m.start()] + line + (m.group(1) or "") + text[m.end():]
+    else:
+        text = text.rstrip("\n") + "\n" + line + "\n"
+    CONFIG_PATH.write_text(text, encoding="utf-8")
 
 
 def parse_key(name: str):
@@ -203,7 +260,7 @@ class ClaudeWindow:
 
     def launch(self):
         path = self.cfg["claude_path"] or os.path.expandvars(r"%LOCALAPPDATA%\AnthropicClaude\claude.exe")
-        print("Claude 没有打开，正在启动…")
+        print("Claude 窗口没打开，正在打开…")
         if Path(path).exists():
             os.startfile(path)
         else:
@@ -255,9 +312,11 @@ class Typer:
     def __init__(self, cfg):
         self.cfg = cfg
         self.kb = keyboard.Controller()
-        self.window = ClaudeWindow(cfg) if cfg["target"] == "claude" and IS_WIN else None
-        if cfg["target"] == "claude" and not IS_WIN:
-            print("（自动切换到 Claude 窗口目前只支持 Windows，将输入到当前窗口）")
+        self.claude = ClaudeWindow(cfg)
+
+    @property
+    def to_claude(self) -> bool:
+        return self.cfg["target"] == "claude" and IS_WIN
 
     def combo(self, spec: str):
         keys = [parse_key(k) for k in spec.replace(" ", "").split("+")]
@@ -267,12 +326,14 @@ class Typer:
             self.kb.release(k)
 
     def send(self, text: str):
-        if self.window:
-            rect = self.window.activate()
-            if self.cfg["new_chat_shortcut"]:
-                self.combo(self.cfg["new_chat_shortcut"])
-                time.sleep(0.8)
-            if self.cfg["click_composer"]:
+        if self.to_claude:
+            rect = self.claude.activate()
+            if self.cfg["new_chat"]:
+                for spec in self.cfg["new_chat_keys"]:
+                    self.combo(spec)
+                    time.sleep(0.3)
+                time.sleep(self.cfg["new_chat_wait"])  # 等新对话页面出来，输入框会自动获得焦点
+            elif self.cfg["click_composer"]:
                 from pynput.mouse import Button, Controller
                 l, t, r, b = rect
                 fx, fy = self.cfg["composer_position"]
@@ -300,31 +361,175 @@ class Typer:
             pyperclip.copy(old_clip)
 
 
+# ---------------------------------------------------------------- 托盘图标
+STATES = {
+    "loading": ((150, 150, 150), "正在启动…"),
+    "idle": ((90, 90, 90), "等待中，按住热键说话"),
+    "paused": ((190, 190, 190), "热键已暂停"),
+    "recording": ((220, 50, 47), "正在录音…"),
+    "transcribing": ((230, 140, 20), "正在识别…"),
+    "sending": ((40, 110, 220), "正在发送到 Claude…"),
+}
+
+
+def make_icon(rgb):
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.ellipse((2, 2, 62, 62), fill=rgb + (255,))
+    # 白色麦克风
+    d.rounded_rectangle((24, 12, 40, 38), radius=8, fill="white")
+    d.arc((17, 22, 47, 46), start=0, end=180, fill="white", width=4)
+    d.line((32, 46, 32, 53), fill="white", width=4)
+    d.line((24, 53, 40, 53), fill="white", width=4)
+    return img
+
+
+class Tray:
+    def __init__(self, app: "App"):
+        import pystray
+        from pystray import Menu, MenuItem as Item
+
+        self.app = app
+        self.images = {k: make_icon(v[0]) for k, v in STATES.items()}
+        cfg = app.cfg
+
+        def toggle(key):
+            def f(icon, item):
+                app.set_option(key, not cfg[key])
+            return f
+
+        def checked(key):
+            return lambda item: bool(cfg[key])
+
+        def set_target(value):
+            return lambda icon, item: app.set_option("target", value)
+
+        def autostart_toggle(icon, item):
+            import autostart
+            try:
+                autostart.disable() if autostart.is_enabled() else autostart.enable(start_now=False)
+            except Exception as e:
+                self.notify(f"设置开机自启失败：{e}")
+
+        def autostart_checked(item):
+            try:
+                import autostart
+                return autostart.is_enabled()
+            except Exception:
+                return False
+
+        menu = Menu(
+            Item(lambda item: "状态：" + STATES[app.state][1], None, enabled=False),
+            Menu.SEPARATOR,
+            Item("启用热键", lambda icon, item: app.toggle_paused(), checked=lambda item: not app.paused),
+            Item("发送到 Claude 桌面版", set_target("claude"), radio=True,
+                 checked=lambda item: cfg["target"] == "claude"),
+            Item("输入到当前窗口", set_target("active"), radio=True,
+                 checked=lambda item: cfg["target"] == "active"),
+            Item("每次提问开新对话", toggle("new_chat"), checked=checked("new_chat")),
+            Item("自动发送（关掉则只粘贴）", toggle("auto_send"), checked=checked("auto_send")),
+            Menu.SEPARATOR,
+            Item("开机自动启动", autostart_toggle, checked=autostart_checked, visible=IS_WIN),
+            Item("打开设置文件", lambda icon, item: _open(CONFIG_PATH)),
+            Item("打开日志", lambda icon, item: _open(LOG_PATH), visible=BACKGROUND),
+            Menu.SEPARATOR,
+            Item("退出", lambda icon, item: app.quit()),
+        )
+        self.icon = pystray.Icon("claude-voice", self.images["loading"], APP_NAME, menu)
+
+    def set_state(self, state: str):
+        self.icon.icon = self.images[state]
+        self.icon.title = f"{APP_NAME}：{STATES[state][1]}"
+        try:
+            self.icon.update_menu()
+        except Exception:
+            pass
+
+    def notify(self, msg: str):
+        print(msg)
+        try:
+            self.icon.notify(msg, APP_NAME)
+        except Exception:
+            pass
+
+
+def _open(path: Path):
+    if not path.exists():
+        path.touch()
+    if IS_WIN:
+        os.startfile(path)
+
+
+# ---------------------------------------------------------------- 只允许运行一个
+def acquire_single_instance():
+    if not IS_WIN:
+        return True
+    import win32api
+    import win32event
+    import winerror
+
+    global _MUTEX
+    _MUTEX = win32event.CreateMutex(None, False, "Local\\claude-voice-hotkey")
+    return win32api.GetLastError() != winerror.ERROR_ALREADY_EXISTS
+
+
 # ---------------------------------------------------------------- 主控制
 class App:
     def __init__(self):
         self.cfg = load_config()
         self.hotkey = parse_key(self.cfg["hotkey"])
         self.cancel_key = parse_key(self.cfg["cancel_key"])
-        self.transcribe = Transcriber(self.cfg)
+        self.state = "loading"
+        self.paused = False
+        self.tray = Tray(self)
         self.typer = Typer(self.cfg)
         self.recorder = Recorder()
+        self.transcribe: Transcriber | None = None
         self.recording = False
         self.toggle_mode = False
         self.key_down = False
         self.press_time = 0.0
         self.jobs: queue.Queue[np.ndarray] = queue.Queue()
         self.lock = threading.Lock()
+        self.listener: keyboard.Listener | None = None
+
+    def set_state(self, state: str):
+        self.state = state
+        self.tray.set_state(state)
+
+    def idle(self):
+        self.set_state("paused" if self.paused else "idle")
+
+    def set_option(self, key, value):
+        self.cfg[key] = value
+        try:
+            save_config_value(key, value)
+        except Exception as e:
+            self.tray.notify(f"保存设置失败：{e}")
+        self.tray.set_state(self.state)
+
+    def toggle_paused(self):
+        self.paused = not self.paused
+        if self.paused and self.recording:
+            self.cancel_recording()
+        if self.state in ("idle", "paused"):
+            self.idle()
 
     # ---- 键盘事件（在 pynput 线程中，要尽快返回）
     def on_press(self, key):
+        if self.paused:
+            return
+        if self.transcribe is None:
+            if key == self.hotkey and not self.key_down:
+                self.key_down = True
+                self.tray.notify("语音识别模型还在加载，请稍等几秒")
+            return
         if key == self.cancel_key:
             with self.lock:
                 if self.recording:
-                    self.recorder.stop()
-                    self.recording = self.toggle_mode = False
-                    beep(BEEP_CANCEL)
-                    print("（已取消）")
+                    self.cancel_recording()
             return
         if key != self.hotkey or self.key_down:
             return  # 忽略按住时的自动重复
@@ -356,11 +561,19 @@ class App:
         try:
             self.recorder.start()
         except Exception as e:
-            print(f"[无法打开麦克风：{e}]")
+            self.tray.notify(f"无法打开麦克风：{e}")
             return
         self.recording = True
         self.toggle_mode = False
+        self.set_state("recording")
         print("\n🎙  正在听…", flush=True)
+
+    def cancel_recording(self):
+        self.recorder.stop()
+        self.recording = self.toggle_mode = False
+        beep(BEEP_CANCEL)
+        print("（已取消）")
+        self.idle()
 
     def finish_recording(self):
         audio = self.recorder.stop()
@@ -368,18 +581,34 @@ class App:
         beep(BEEP_STOP)
         if len(audio) < SAMPLE_RATE * 0.4:
             print("（太短，已忽略）")
+            self.idle()
             return
+        self.set_state("transcribing")
         self.jobs.put(audio)
 
     # ---- 处理线程
     def worker(self):
+        try:
+            self.transcribe = Transcriber(self.cfg)
+        except Exception as e:
+            self.tray.notify(f"语音识别模型加载失败：{e}")
+            return
+        self.idle()
+        where = "Claude 桌面版" if self.typer.to_claude else "当前窗口"
+        print(f"\n准备好了。按住【{self.cfg['hotkey']}】说话，松开后发到{where}；"
+              f"轻按一次可持续录音，再按一次结束；录音时按【{self.cfg['cancel_key']}】取消。")
+        if not BACKGROUND:
+            print("右键任务栏托盘里的麦克风图标可以改设置或退出；在本窗口按 Ctrl+C 也能退出。\n")
         while True:
             audio = self.jobs.get()
+            if audio is None:
+                return
             try:
+                self.set_state("transcribing")
                 t0 = time.monotonic()
                 text = self.transcribe(audio)
                 if not text:
-                    print("（没听清，请再说一次）")
+                    self.tray.notify("没听清，请再说一次")
                     continue
                 print(f"你：{text}   [识别 {time.monotonic() - t0:.1f}s]")
                 # 等热键松开再操作键盘，否则 Ctrl 还按着会变成别的快捷键
@@ -387,27 +616,41 @@ class App:
                     if not self.key_down:
                         break
                     time.sleep(0.05)
+                self.set_state("sending")
                 self.typer.send(text)
             except Exception as e:
-                print(f"\n[出错：{e}]")
+                self.tray.notify(f"出错：{e}")
+            finally:
+                if not self.recording:
+                    self.idle()
+
+    def quit(self):
+        print("再见！")
+        if self.listener:
+            self.listener.stop()
+        self.jobs.put(None)
+        self.tray.icon.stop()
 
     def run(self):
+        self.listener = keyboard.Listener(on_press=self.on_press, on_release=self.on_release)
+        self.listener.start()
         threading.Thread(target=self.worker, daemon=True).start()
-        where = "Claude 桌面版" if self.typer.window else "当前窗口"
-        print(
-            f"\n准备好了。按住【{self.cfg['hotkey']}】说话，松开后会发到{where}；"
-            f"轻按一次可持续录音，再按一次结束；录音时按【{self.cfg['cancel_key']}】取消。\n"
-            f"在本窗口按 Ctrl+C 退出。\n"
-        )
-        with keyboard.Listener(on_press=self.on_press, on_release=self.on_release) as listener:
-            try:
-                while listener.is_alive():
-                    listener.join(0.5)
-            except KeyboardInterrupt:
-                print("再见！")
+        if BACKGROUND:
+            self.tray.icon.run()
+            return
+        # 控制台模式：托盘在后台线程，主线程等 Ctrl+C
+        self.tray.icon.run_detached()
+        try:
+            while self.listener.is_alive():
+                self.listener.join(0.5)
+        except KeyboardInterrupt:
+            self.quit()
 
 
 if __name__ == "__main__":
-    if IS_WIN:
-        sys.stdout.reconfigure(encoding="utf-8")
+    if not acquire_single_instance():
+        print("已经有一个在运行了（看看任务栏右下角的麦克风图标）。")
+        if not BACKGROUND:
+            time.sleep(3)
+        sys.exit(0)
     App().run()

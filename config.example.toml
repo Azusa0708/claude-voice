@@ -1,4 +1,5 @@
-# 随时语音提问 Claude 的设置。改完重启程序生效。
+# 随时语音提问 Claude 的设置。改完重启程序生效（托盘菜单里的开关会立即生效并自动保存到这里）。
+# 第一次运行时会从 config.example.toml 复制出 config.toml，之后只改 config.toml 就行。
 
 # 热键：按住说话，或轻按一次开始、再按一次结束。
 # 可用名字：ctrl_r, alt_r, shift_r, caps_lock, f1 … f12, scroll_lock, pause 等
@@ -12,14 +13,16 @@ hold_threshold = 0.35     # 按住超过这么多秒算“按住说话”，否�
 target = "claude"
 auto_send = true          # false：只粘贴不发送，方便你先改一改再按回车
 
-# 只在 target = "claude" 时有用
-new_chat_shortcut = ""    # 每次都开新对话：填 Claude 的新对话快捷键，比如 "ctrl+shift+o"
-click_composer = false    # 如果文字没进到输入框：改成 true，会先点一下输入框
+# 以下只在 target = "claude" 时有用
+new_chat = true           # 每次提问前先开一个新对话
+new_chat_keys = ["ctrl+1", "ctrl+n"]  # Ctrl+1 切到“对话”页，Ctrl+N 新建对话
+new_chat_wait = 1.0       # 新对话页面打开要等几秒；电脑慢就调大
+click_composer = false    # 不开新对话时，如果文字没进输入框，改成 true 会先点一下输入框
 composer_position = [0.5, 0.9]  # 输入框在窗口里的相对位置（横向, 纵向），0~1
 claude_path = ""          # 找不到 Claude 时填 claude.exe 的完整路径
 
 # 语音识别（本地运行，不上传录音）
 whisper_model = "small"   # tiny / base / small / medium / large-v3：越大越准越慢
-whisper_device = "auto"   # auto / cpu / cuda
+whisper_device = "auto"   # auto / cpu / cuda（显卡库不可用时会自动改用 cpu）
 language = ""             # 留空自动识别；只说中文填 "zh" 更快更稳
 initial_prompt = "以下是普通话的句子，使用简体中文和标点。"

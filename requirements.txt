@@ -3,5 +3,7 @@ sounddevice>=0.5
 numpy
 pynput>=1.8
 pyperclip>=1.9
+pystray>=0.19
+pillow>=10
 pywin32>=308; sys_platform == "win32"
 psutil>=6.0
