@@ -63,6 +63,7 @@ python voice_claude.py
 - **识别成繁体**：设 `language = "zh"`。
 - **找不到 Claude**：在 `config.toml` 里把 `claude_path` 填成 `claude.exe` 的完整路径。
 - **识别太慢**：把 `whisper_model` 换成 `base` 或 `tiny`。
+- **有 NVIDIA 显卡但提示缺少 cublas / CUDA 运行库**：程序会自动改用 CPU。想用显卡加速，可以在环境里装 `pip install nvidia-cublas-cu12 nvidia-cudnn-cu12==9.*`。
 
 ## 文件
 

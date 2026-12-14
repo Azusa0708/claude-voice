@@ -20,6 +20,10 @@ import time
 import tomllib
 from pathlib import Path
 
+# 关掉 huggingface 下载模型时在 Windows 上的 symlink 提示和未登录提示
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+os.environ.setdefault("HF_HUB_VERBOSITY", "error")
+
 import numpy as np
 import pyperclip
 import sounddevice as sd
@@ -111,10 +115,16 @@ class Recorder:
 
 
 # ---------------------------------------------------------------- 语音转文字
+def _is_gpu_error(e: Exception) -> bool:
+    msg = str(e).lower()
+    return any(k in msg for k in ("cublas", "cudnn", "cuda", "cudart", ".dll"))
+
+
 class Transcriber:
     def __init__(self, cfg):
-        from faster_whisper import WhisperModel
-
+        self.cfg = cfg
+        self.language = cfg["language"] or None
+        self.initial_prompt = cfg["initial_prompt"] or None
         device = cfg["whisper_device"]
         if device == "auto":
             try:
@@ -122,18 +132,46 @@ class Transcriber:
                 device = "cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu"
             except Exception:
                 device = "cpu"
-        compute = "float16" if device == "cuda" else "int8"
-        print(f"加载语音识别模型 {cfg['whisper_model']}（{device}），首次运行会下载，请稍等…")
-        self.model = WhisperModel(cfg["whisper_model"], device=device, compute_type=compute)
-        self.language = cfg["language"] or None
-        self.initial_prompt = cfg["initial_prompt"] or None
+        self._load(device)
+        if self.device == "cuda":
+            # 有显卡但没装 CUDA 运行库时，要到真正计算才会报错，所以先试算一次
+            try:
+                list(self.model.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), vad_filter=False)[0])
+            except Exception as e:
+                if not _is_gpu_error(e):
+                    raise
+                print("显卡加速不可用（缺少 CUDA 运行库），改用 CPU。")
+                self._load("cpu")
 
-    def __call__(self, audio: np.ndarray) -> str:
+    def _load(self, device: str):
+        from faster_whisper import WhisperModel
+
+        compute = "float16" if device == "cuda" else "int8"
+        name = self.cfg["whisper_model"]
+        print(f"加载语音识别模型 {name}（{device}）…")
+        try:  # 已经下载过就直接用本地文件，启动更快，也不用联网
+            self.model = WhisperModel(name, device=device, compute_type=compute, local_files_only=True)
+        except Exception:
+            print("首次使用，正在下载模型，请稍等…")
+            self.model = WhisperModel(name, device=device, compute_type=compute)
+        self.device = device
+
+    def _run(self, audio: np.ndarray) -> str:
         segments, _ = self.model.transcribe(
             audio, language=self.language, beam_size=5,
             vad_filter=True, initial_prompt=self.initial_prompt,
         )
         return "".join(s.text for s in segments).strip()
+
+    def __call__(self, audio: np.ndarray) -> str:
+        try:
+            return self._run(audio)
+        except Exception as e:
+            if self.device != "cuda" or not _is_gpu_error(e):
+                raise
+            print("显卡加速出错，改用 CPU 重新识别…")
+            self._load("cpu")
+            return self._run(audio)
 
 
 # ---------------------------------------------------------------- 找到并激活 Claude 窗口（Windows）
