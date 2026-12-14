@@ -72,7 +72,7 @@ def variants(word: str) -> list[str]:
     w = word.strip().upper()
     out = [w]
     if "CLAUDE" in w:
-        out += [w.replace("CLAUDE", "CLOUD"), w.replace("CLAUDE", "CLAW")]
+        out += [w.replace("CLAUDE", x) for x in ("CLOUD", "CLAW", "CROWD")]
         if w.startswith("HEY "):
             out.append("HI " + w[4:])
         if w == "HEY CLAUDE":
@@ -134,7 +134,7 @@ def wake_targets(words: list[str]) -> tuple[list[str], list[str]]:
                 en.append(tok.lower())
         zh += re.findall(r"[\u4e00-\u9fff]+", w)
         if "CLAUDE" in w.upper():
-            en += ["cloud", "claw", "clawed"]
+            en += ["cloud", "clouds", "claw", "claws", "clawed", "crowd", "crowds", "crowed", "clod", "clyde"]
             zh += ["克劳德", "克洛德", "克劳的"]
     return en, zh
 
@@ -144,7 +144,7 @@ def wake_text_match(text: str, words: list[str]) -> bool:
     low = text.lower()
     for tok in re.findall(r"[a-z']+", low):
         for t in en:
-            if tok == t or (len(tok) >= 4 and difflib.SequenceMatcher(None, tok, t).ratio() >= 0.7):
+            if tok == t or (len(tok) >= 4 and difflib.SequenceMatcher(None, tok, t).ratio() >= 0.75):
                 return True
     for t in zh:
         if t in text or any(difflib.SequenceMatcher(None, seg, t).ratio() >= 0.67
