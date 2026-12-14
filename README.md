@@ -35,6 +35,8 @@ pip install -r requirements.txt
 | `uninstall_autostart.bat` | 取消开机自启 |
 | `start_background.bat` | 只这一次在后台启动（不设开机自启） |
 | `start.bat` | 带命令行窗口启动，能看到识别结果和报错，排查问题时用 |
+| `start_debug.bat` | 同上，并且每 2 秒显示一次麦克风音量和唤醒词“差一点”的情况 |
+| `wake_test.bat` | 只测试唤醒词：实时显示音量，说唤醒词看能不能检测到 |
 
 程序同一时间只会运行一个，重复启动不会多开。第一次启动会下载语音识别模型（small 约 480 MB）。
 
@@ -76,7 +78,8 @@ pip install -r requirements.txt
 - `language = "zh"`：只说中文时填上，识别更快更稳。
 - `whisper_model`：电脑慢就改 `base`，想更准改 `medium`。
 - `wake_words`：换唤醒词，中英文都可以，比如 `["HEY CLAUDE", "你好克劳德"]`，不需要训练。
-- `wake_threshold`：叫不醒就调小（比如 0.15），经常误触发就调大（比如 0.35）。
+- `wake_threshold`：叫不醒就调小（比如 0.1），经常误触发就调大（比如 0.3）。
+- `wake_variants`：默认也接受 “Hey Cloud”、“Hi Claude”、“嘿克劳德” 这些读法。
 - `new_chat_keys`：开新对话用的快捷键。默认先按 `Ctrl+1` 切到“对话”页，再按 `Ctrl+N` 新建对话。
 - `new_chat_wait`：新对话页面打开要等几秒，如果第一个字没打进去就调大。
 
@@ -84,6 +87,7 @@ pip install -r requirements.txt
 
 - **按热键没反应**：如果前台是“以管理员身份运行”的程序，普通权限收不到按键。可以右键 `start_background.bat` 用管理员身份运行。
 - **文字没进输入框**：开新对话时 Claude 会自动把光标放进输入框；如果没有，把 `new_chat_wait` 调大一点。不开新对话时，可以设 `click_composer = true`。
+- **唤醒不了**：先运行 `wake_test.bat`，说几次 “Hey Claude”。音量条不动说明麦克风没收到声音，检查 Windows 的默认麦克风；出现“差一点”就把 `config.toml` 里的 `wake_threshold` 调小（比如 0.1）。
 - **唤醒后录个不停**：周围比较吵时，把 `wake_min_level` 调大一点（比如 0.02）。也可以随时按右 Ctrl 结束。
 - **说完问题前就被截断**：把 `wake_silence` 调大一点（比如 1.5）。
 - **识别成繁体**：设 `language = "zh"`。

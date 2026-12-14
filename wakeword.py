@@ -63,25 +63,62 @@ def ensure_model(log: Callable[[str], None] = print) -> Path:
     return d
 
 
-def write_keywords(words: list[str], score: float, threshold: float) -> Path:
+def variants(word: str) -> list[str]:
+    """同一个唤醒词的几种常见读法，都算唤醒（比如中文口音把 Claude 读成“克劳德”）。"""
+    w = word.strip().upper()
+    out = [w]
+    if "CLAUDE" in w:
+        out += [w.replace("CLAUDE", "CLOUD"), w.replace("CLAUDE", "CLAW")]
+        if w.startswith("HEY "):
+            out.append("HI " + w[4:])
+        if w == "HEY CLAUDE":
+            out.append("嘿克劳德")
+    return out
+
+
+def write_keywords(words: list[str], score: float, threshold: float,
+                   use_variants: bool = True, name: str = "keywords.txt") -> Path:
     """把唤醒词（中文、英文或混合）转换成模型用的音素，写进 keywords.txt。"""
     import sherpa_onnx
 
     d = model_dir()
-    texts = [w.strip().upper() for w in words if w.strip()]
+    pairs = []  # (要转换的文字, 显示用的名字)
+    for w in words:
+        if not w.strip():
+            continue
+        label = w.strip().upper().replace(" ", "_")
+        for v in (variants(w) if use_variants else [w.strip().upper()]):
+            pairs.append((v, label))
     token_lists = sherpa_onnx.text2token(
-        texts, tokens=str(d / MODEL_FILES["tokens"]),
+        [p[0] for p in pairs], tokens=str(d / MODEL_FILES["tokens"]),
         tokens_type="phone+ppinyin", lexicon=str(d / MODEL_FILES["lexicon"]),
     )
-    lines = []
-    for text, toks in zip(texts, token_lists):
+    lines, seen = [], set()
+    for (text, label), toks in zip(pairs, token_lists):
         if not toks:
             raise ValueError(f"唤醒词“{text}”无法识别：英文单词要在词典里，中文请用汉字。")
-        label = text.replace(" ", "_")
-        lines.append(f"{' '.join(toks)} :{score} #{threshold} @{label}")
-    path = d / "keywords.txt"
+        key = " ".join(toks)
+        if key in seen:
+            continue
+        seen.add(key)
+        lines.append(f"{key} :{score} #{threshold} @{label}")
+    path = d / name
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
+
+
+def make_spotter(keywords: Path):
+    import sherpa_onnx
+
+    d = model_dir()
+    return sherpa_onnx.KeywordSpotter(
+        tokens=str(d / MODEL_FILES["tokens"]),
+        encoder=str(d / MODEL_FILES["encoder"]),
+        decoder=str(d / MODEL_FILES["decoder"]),
+        joiner=str(d / MODEL_FILES["joiner"]),
+        keywords_file=str(keywords),
+        num_threads=1,
+    )
 
 
 class WakeListener(threading.Thread):
@@ -120,33 +157,51 @@ class WakeListener(threading.Thread):
             self.log(f"唤醒词出错：{e}")
 
     def _run(self):
-        import sherpa_onnx
-
-        d = ensure_model(self.log)
-        keywords = write_keywords(self.cfg["wake_words"], self.cfg["wake_score"], self.cfg["wake_threshold"])
-        kws = sherpa_onnx.KeywordSpotter(
-            tokens=str(d / MODEL_FILES["tokens"]),
-            encoder=str(d / MODEL_FILES["encoder"]),
-            decoder=str(d / MODEL_FILES["decoder"]),
-            joiner=str(d / MODEL_FILES["joiner"]),
-            keywords_file=str(keywords),
-            num_threads=1,
-        )
+        ensure_model(self.log)
+        kws = make_spotter(write_keywords(
+            self.cfg["wake_words"], self.cfg["wake_score"], self.cfg["wake_threshold"],
+            self.cfg.get("wake_variants", True)))
         stream = kws.create_stream()
+        debug = bool(self.cfg.get("wake_debug"))
+        if debug:  # 调试：再开一个很灵敏的检测器，显示“差一点就唤醒”的情况
+            loose = make_spotter(write_keywords(
+                self.cfg["wake_words"], self.cfg["wake_score"], 0.05,
+                self.cfg.get("wake_variants", True), "keywords_debug.txt"))
+            loose_stream = loose.create_stream()
+            frames, peak, last_report = 0, 0.0, time.monotonic()
         chunks: queue.Queue[np.ndarray] = queue.Queue()
         levels = collections.deque(maxlen=100)  # 最近 10 秒的音量，用来估计环境噪音
 
         with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=CHUNK,
                             callback=lambda data, *_: chunks.put(data[:, 0].copy())):
-            self.log(f"唤醒词已开启：说“{' / '.join(self.cfg['wake_words'])}”，听到提示音后提问。")
+            try:
+                mic = sd.query_devices(kind="input")["name"]
+            except Exception:
+                mic = "默认麦克风"
+            self.log(f"唤醒词已开启（{mic}）：说“{' / '.join(self.cfg['wake_words'])}”，听到提示音后提问。")
             while self.running:
                 try:
                     samples = chunks.get(timeout=0.5)
                 except queue.Empty:
                     continue
+                if debug:
+                    frames += 1
+                    peak = max(peak, _rms(samples))
+                    if time.monotonic() - last_report > 2:
+                        hint = "（麦克风几乎没声音！）" if peak < 0.003 else ""
+                        busy = "，主程序忙，暂停检测" if self.is_busy() else ""
+                        self.log(f"[调试] 2 秒内收到 {frames} 段音频，最大音量 {peak:.3f}{hint}{busy}")
+                        frames, peak, last_report = 0, 0.0, time.monotonic()
                 if self.is_busy():
                     continue
                 levels.append(_rms(samples))
+                if debug:
+                    loose_stream.accept_waveform(SAMPLE_RATE, samples)
+                    while loose.is_ready(loose_stream):
+                        loose.decode_stream(loose_stream)
+                        if r := loose.get_result(loose_stream):
+                            self.log(f"[调试] 灵敏模式检测到：{r}（如果正式检测没反应，把 wake_threshold 调小）")
+                            loose.reset_stream(loose_stream)
                 stream.accept_waveform(SAMPLE_RATE, samples)
                 hit = None
                 while kws.is_ready(stream):
@@ -221,3 +276,61 @@ def _drain(q: queue.Queue):
             q.get_nowait()
     except queue.Empty:
         pass
+
+
+# ---------------------------------------------------------------- 测试模式
+def test_mode():
+    """python wakeword.py：实时显示麦克风音量和唤醒检测结果，用来调 wake_threshold。"""
+    import sys
+
+    from voice_claude import load_config
+
+    if sys.stdout:
+        sys.stdout.reconfigure(encoding="utf-8")
+    cfg = load_config()
+    ensure_model()
+    th = cfg["wake_threshold"]
+    use_var = cfg.get("wake_variants", True)
+    main = make_spotter(write_keywords(cfg["wake_words"], cfg["wake_score"], th, use_var, "keywords.txt"))
+    loose = make_spotter(write_keywords(cfg["wake_words"], cfg["wake_score"], 0.05, use_var, "keywords_test.txt"))
+    s_main, s_loose = main.create_stream(), loose.create_stream()
+    print(f"麦克风：{sd.query_devices(kind='input')['name']}")
+    print(f"唤醒词：{cfg['wake_words']}，当前 wake_threshold = {th}")
+    print("对着麦克风说唤醒词试试。按 Ctrl+C 结束。\n")
+    chunks: queue.Queue[np.ndarray] = queue.Queue()
+    last_print = 0.0
+    peak = 0.0
+    with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=CHUNK,
+                        callback=lambda data, *_: chunks.put(data[:, 0].copy())):
+        try:
+            while True:
+                try:
+                    x = chunks.get(timeout=0.3)  # 带超时，Windows 上 Ctrl+C 才能生效
+                except queue.Empty:
+                    continue
+                peak = max(peak, _rms(x))
+                hits = []
+                for spotter, stream, tag in ((main, s_main, "main"), (loose, s_loose, "loose")):
+                    stream.accept_waveform(SAMPLE_RATE, x)
+                    while spotter.is_ready(stream):
+                        spotter.decode_stream(stream)
+                        if r := spotter.get_result(stream):
+                            hits.append((tag, r))
+                            spotter.reset_stream(stream)
+                for tag, r in hits:
+                    if tag == "main":
+                        print(f"\r✅ 唤醒成功：{r}" + " " * 40)
+                    elif not any(t == "main" for t, _ in hits):
+                        print(f"\r…差一点：{r}（把 wake_threshold 调小到 0.1~0.15 就能唤醒）" + " " * 10)
+                now = time.monotonic()
+                if now - last_print > 0.3:
+                    bar = "█" * min(40, int(peak * 400))
+                    level = "太小，靠近麦克风或调大输入音量" if peak < 0.005 else ""
+                    print(f"\r音量 {peak:.3f} {bar:<40} {level}", end="", flush=True)
+                    peak, last_print = 0.0, now
+        except KeyboardInterrupt:
+            print("\n结束。")
+
+
+if __name__ == "__main__":
+    test_mode()

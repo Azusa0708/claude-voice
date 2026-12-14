@@ -79,7 +79,8 @@ DEFAULT_CONFIG = {
     "initial_prompt": "以下是普通话的句子，使用简体中文和标点。",
     "wake_word": True,           # 说唤醒词开始提问
     "wake_words": ["HEY CLAUDE"],
-    "wake_threshold": 0.25,      # 越小越容易唤醒（也越容易误触发）
+    "wake_threshold": 0.15,      # 越小越容易唤醒（也越容易误触发）
+    "wake_variants": True,       # 同时接受常见读法，比如 Hey Cloud、嘿克劳德
     "wake_score": 1.0,
     "wake_silence": 1.0,         # 唤醒后停顿多少秒算说完
     "wake_no_speech_timeout": 6.0,
@@ -90,9 +91,33 @@ DEFAULT_CONFIG = {
 
 
 # ---------------------------------------------------------------- 设置文件
+def merge_new_settings():
+    """升级后，把 config.example.toml 里新增的设置项补进用户的 config.toml（不改已有的）。"""
+    ex_text = EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8")
+    user_text = CONFIG_PATH.read_text(encoding="utf-8")
+    user = tomllib.loads(user_text)
+    missing = [k for k in tomllib.loads(ex_text) if k not in user]
+    if not missing:
+        return
+    lines = []
+    for k in missing:
+        if m := re.search(rf"^{re.escape(k)}\s*=.*$", ex_text, re.M):
+            lines.append(m.group(0))
+    CONFIG_PATH.write_text(
+        user_text.rstrip("\n") + "\n\n# —— 新版本新增的设置（自动补上，可以修改）——\n" + "\n".join(lines) + "\n",
+        encoding="utf-8",
+    )
+    print(f"已把新设置项补进 config.toml：{', '.join(missing)}")
+
+
 def load_config() -> dict:
     if not CONFIG_PATH.exists() and EXAMPLE_CONFIG_PATH.exists():
         shutil.copy(EXAMPLE_CONFIG_PATH, CONFIG_PATH)
+    elif CONFIG_PATH.exists() and EXAMPLE_CONFIG_PATH.exists():
+        try:
+            merge_new_settings()
+        except Exception as e:
+            print(f"补充新设置项失败：{e}")
     cfg = dict(DEFAULT_CONFIG)
     if CONFIG_PATH.exists():
         with open(CONFIG_PATH, "rb") as f:
@@ -492,6 +517,8 @@ def acquire_single_instance():
 class App:
     def __init__(self):
         self.cfg = load_config()
+        if "--debug" in sys.argv:
+            self.cfg["wake_debug"] = True
         self.hotkey = parse_key(self.cfg["hotkey"])
         self.cancel_key = parse_key(self.cfg["cancel_key"])
         self.state = "loading"
