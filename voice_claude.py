@@ -86,6 +86,8 @@ DEFAULT_CONFIG = {
     "wake_words": ["HEY CLAUDE"],
     "wake_threshold": 0.15,      # 越小越容易唤醒（也越容易误触发）
     "wake_variants": True,       # 同时接受常见读法，比如 Hey Cloud、嘿克劳德
+    "wake_verify": True,         # 拿不准时用语音识别再确认一次
+    "wake_vad": True,            # 短短一句话时也用语音识别听一遍
     "wake_score": 1.0,
     "wake_silence": 1.0,         # 唤醒后停顿多少秒算说完
     "wake_no_speech_timeout": 6.0,
@@ -223,6 +225,7 @@ def _is_gpu_error(e: Exception) -> bool:
 class Transcriber:
     def __init__(self, cfg):
         self.cfg = cfg
+        self.lock = threading.Lock()  # 问题识别和唤醒词二次确认可能同时调用
         self.language = cfg["language"] or None
         self.initial_prompt = cfg["initial_prompt"] or None
         device = cfg["whisper_device"]
@@ -264,14 +267,27 @@ class Transcriber:
         return "".join(s.text for s in segments).strip()
 
     def __call__(self, audio: np.ndarray) -> str:
-        try:
-            return self._run(audio)
-        except Exception as e:
-            if self.device != "cuda" or not _is_gpu_error(e):
-                raise
-            print("显卡加速出错，改用 CPU 重新识别…")
-            self._load("cpu")
-            return self._run(audio)
+        with self.lock:
+            try:
+                return self._run(audio)
+            except Exception as e:
+                if self.device != "cuda" or not _is_gpu_error(e):
+                    raise
+                print("显卡加速出错，改用 CPU 重新识别…")
+                self._load("cpu")
+                return self._run(audio)
+
+    def verify_wake(self, audio: np.ndarray, words: list[str]) -> tuple[bool, str]:
+        """唤醒词二次确认：听一下这 2 秒里是不是说了唤醒词。"""
+        from wakeword import wake_text_match
+
+        with self.lock:
+            segments, _ = self.model.transcribe(
+                normalize(audio), language="en", beam_size=1, vad_filter=False,
+                condition_on_previous_text=False, without_timestamps=True,
+            )
+            text = "".join(s.text for s in segments).strip()
+        return wake_text_match(text, words), text
 
 
 # ---------------------------------------------------------------- 找到并激活 Claude 窗口（Windows）
@@ -591,6 +607,7 @@ class App:
         self.wake = WakeListener(
             self.cfg, on_wake=self.on_wake, on_audio=self.on_wake_audio,
             on_cancel=self.on_wake_cancel, is_busy=self.busy,
+            verify=lambda audio: self.transcribe.verify_wake(audio, self.cfg["wake_words"]),
             log=lambda m: print(m),
         )
         self.wake.start()

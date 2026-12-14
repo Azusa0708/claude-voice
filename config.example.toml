@@ -17,6 +17,8 @@ wake_word = true
 wake_words = ["HEY CLAUDE"]   # 可以写多个，中英文都行，比如 ["HEY CLAUDE", "你好克劳德"]
 wake_threshold = 0.15     # 越小越容易唤醒，也越容易误触发；叫不醒就调小，经常误触发就调大
 wake_variants = true      # 同时接受常见读法，比如 Hey Cloud、Hi Claude、嘿克劳德
+wake_verify = true        # 检测器拿不准时，用语音识别再听一遍确认（大约多等 0.5~1 秒）
+wake_vad = true           # 只说了一句很短的话（比如 “Hey Claude”）时，也用语音识别听一遍，对口音和小声更宽容
 wake_silence = 1.0        # 唤醒后停顿多少秒算说完
 wake_min_level = 0.01     # 低于这个音量算安静；环境吵、总是录不停就调大
 

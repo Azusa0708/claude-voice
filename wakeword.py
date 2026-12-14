@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import collections
+import difflib
 import queue
+import re
 import shutil
 import tarfile
 import tempfile
@@ -123,12 +125,165 @@ def make_spotter(keywords: Path):
     )
 
 
+def wake_targets(words: list[str]) -> tuple[list[str], list[str]]:
+    """二次确认时要找的词：英文单词（较长的那些）和中文字串。"""
+    en, zh = [], []
+    for w in words:
+        for tok in re.findall(r"[A-Za-z']+", w):
+            if len(tok) >= 4:
+                en.append(tok.lower())
+        zh += re.findall(r"[\u4e00-\u9fff]+", w)
+        if "CLAUDE" in w.upper():
+            en += ["cloud", "claw", "clawed"]
+            zh += ["克劳德", "克洛德", "克劳的"]
+    return en, zh
+
+
+def wake_text_match(text: str, words: list[str]) -> bool:
+    en, zh = wake_targets(words)
+    low = text.lower()
+    for tok in re.findall(r"[a-z']+", low):
+        for t in en:
+            if tok == t or (len(tok) >= 4 and difflib.SequenceMatcher(None, tok, t).ratio() >= 0.7):
+                return True
+    for t in zh:
+        if t in text or any(difflib.SequenceMatcher(None, seg, t).ratio() >= 0.67
+                            for seg in re.findall(r"[\u4e00-\u9fff]+", text)):
+            return True
+    return False
+
+
+class Detector:
+    """唤醒检测，三条路：
+
+    1. 关键词检测器很有把握：直接唤醒（最快）。
+    2. 灵敏的关键词检测器觉得“像”：把最近 2.5 秒交给语音识别确认。
+    3. 听到一句很短的话（0.4~2.5 秒，前后有停顿）：也交给语音识别听一遍，
+       看是不是唤醒词。这条不依赖关键词模型，对口音和小声更宽容。
+    """
+
+    LOOSE_THRESHOLD = 0.05
+
+    def __init__(self, cfg: dict, verify=None, log=print, loose: bool | None = None):
+        self.cfg = cfg
+        self.verify = verify if cfg.get("wake_verify", True) else None
+        self.log = log
+        variants_on = cfg.get("wake_variants", True)
+        self.strict = make_spotter(write_keywords(
+            cfg["wake_words"], cfg["wake_score"], cfg["wake_threshold"], variants_on, "keywords.txt"))
+        use_loose = self.verify is not None or cfg.get("wake_debug") if loose is None else loose
+        self.loose = make_spotter(write_keywords(
+            cfg["wake_words"], cfg["wake_score"], self.LOOSE_THRESHOLD, variants_on, "keywords_loose.txt")
+        ) if use_loose else None
+        self.ring = collections.deque(maxlen=25)  # 最近 2.5 秒
+        self.use_vad = self.verify is not None and cfg.get("wake_vad", True)
+        self.levels = collections.deque(maxlen=100)
+        self.reset()
+
+    def reset(self):
+        self.s_strict = self.strict.create_stream()
+        self.s_loose = self.loose.create_stream() if self.loose else None
+        self.pending: tuple[str, int] | None = None
+        self.ring.clear()
+        self.utt: list[np.ndarray] | None = None  # 正在听的一句话
+        self.loud = 0
+        self.silent = 0
+        self.quiet = 0
+        self.too_long = False
+
+    @staticmethod
+    def _step(spotter, stream, samples):
+        stream.accept_waveform(SAMPLE_RATE, samples)
+        hit = None
+        while spotter.is_ready(stream):
+            spotter.decode_stream(stream)
+            if r := spotter.get_result(stream):
+                hit = r
+                spotter.reset_stream(stream)
+        return hit
+
+    def feed(self, samples: np.ndarray, raw_level: float | None = None):
+        """返回 None，或 (类型, 唤醒词, 确认时听到的文字)。
+        类型：strict 直接唤醒 / verified 二次确认通过 / rejected 确认没通过 / near 差一点（没开二次确认）"""
+        self.ring.append(samples)
+        hit = self._step(self.strict, self.s_strict, samples)
+        if hit:
+            self.reset()
+            return ("strict", hit, "")
+        level = rms(samples) if raw_level is None else raw_level
+        short_utterance = self._vad(samples, level) if self.use_vad else None
+        if not self.loose:
+            return None
+        loose_hit = self._step(self.loose, self.s_loose, samples)
+        if loose_hit and not self.pending:
+            self.pending = (loose_hit, 4)  # 再等 0.4 秒，看严格检测器会不会也触发
+            return None
+        if not self.pending:
+            if short_utterance is not None:
+                ok, text = self.verify(short_utterance)
+                label = self.cfg["wake_words"][0].upper().replace(" ", "_")
+                # 单独的一句话要短，才算唤醒词（避免“云真好看”这类整句话里碰巧有相近的词）
+                words = re.findall(r"[A-Za-z']+|[\u4e00-\u9fff]", text)
+                if ok and len(words) <= 6:
+                    self.reset()
+                    return ("verified", label, text)
+                return ("rejected", label, text)
+            return None
+        label, left = self.pending
+        if left > 1:
+            self.pending = (label, left - 1)
+            return None
+        self.pending = None
+        if not self.verify:
+            return ("near", label, "")
+        ok, text = self.verify(np.concatenate(self.ring))
+        if ok:
+            self.reset()
+            return ("verified", label, text)
+        return ("rejected", label, text)
+
+    def _vad(self, samples: np.ndarray, level: float) -> np.ndarray | None:
+        """按（放大前的）音量切出一句话；前后都有停顿的短话（像单独说一句唤醒词）就返回它的音频。"""
+        self.levels.append(level)
+        if len(self.levels) < 10:
+            return None
+        noise = float(np.percentile(self.levels, 15))
+        loud = level > max(noise * 2.5, 1e-5)
+        if self.utt is None:
+            if not loud:
+                self.quiet += 1
+                self.loud = 0
+                return None
+            self.loud += 1
+            if self.loud >= 2:
+                if self.quiet >= 6:  # 前面安静了 0.6 秒以上，才可能是单独说的唤醒词
+                    self.utt = list(self.ring)[-4:]  # 往前多带 0.2 秒，免得切掉开头
+                    self.silent = 0
+                    self.too_long = False
+                self.quiet = 0
+            return None
+        self.utt.append(samples)
+        self.silent = 0 if loud else self.silent + 1
+        if len(self.utt) > 30:
+            self.too_long = True  # 超过 3 秒，不是唤醒词；等它说完
+            self.utt = self.utt[-10:]
+        if self.silent < 5:  # 还没停顿 0.5 秒
+            return None
+        clip, too_long = self.utt, self.too_long
+        self.utt, self.loud, self.quiet = None, 0, self.silent
+        speech = len(clip) - self.silent - 2
+        if too_long or not (4 <= speech <= 22):
+            return None
+        return np.concatenate(clip)
+
+
 class WakeListener(threading.Thread):
     """后台线程：待机时检测唤醒词；唤醒后录音，直到说完（静音一段时间）为止。"""
 
-    def __init__(self, cfg: dict, *, on_wake, on_audio, on_cancel, is_busy, log=print):
+    def __init__(self, cfg: dict, *, on_wake, on_audio, on_cancel, is_busy, verify=None, log=print):
         super().__init__(daemon=True)
         self.cfg = cfg
+        self.verify = verify          # 二次确认：传入一小段音频，返回 (是不是唤醒词, 听到的文字)
         self.on_wake = on_wake        # 听到唤醒词
         self.on_audio = on_audio      # 一段问题录完了，参数是 float32 音频
         self.on_cancel = on_cancel    # 唤醒后没说话或被取消
@@ -160,17 +315,9 @@ class WakeListener(threading.Thread):
 
     def _run(self):
         ensure_model(self.log)
-        kws = make_spotter(write_keywords(
-            self.cfg["wake_words"], self.cfg["wake_score"], self.cfg["wake_threshold"],
-            self.cfg.get("wake_variants", True)))
-        stream = kws.create_stream()
+        detector = Detector(self.cfg, verify=self.verify, log=self.log)
         debug = bool(self.cfg.get("wake_debug"))
-        if debug:  # 调试：再开一个很灵敏的检测器，显示“差一点就唤醒”的情况
-            loose = make_spotter(write_keywords(
-                self.cfg["wake_words"], self.cfg["wake_score"], 0.05,
-                self.cfg.get("wake_variants", True), "keywords_debug.txt"))
-            loose_stream = loose.create_stream()
-            frames, peak, last_report = 0, 0.0, time.monotonic()
+        frames, peak, last_report = 0, 0.0, time.monotonic()
         chunks: queue.Queue[np.ndarray] = queue.Queue()
         levels = collections.deque(maxlen=100)  # 最近 10 秒的音量，用来估计环境噪音
         agc = AutoGain(max_gain=self.cfg["max_gain"]) if self.cfg.get("auto_gain", True) else None
@@ -197,28 +344,25 @@ class WakeListener(threading.Thread):
                 if self.is_busy():
                     continue
                 levels.append(rms(samples))
-                if debug:
-                    loose_stream.accept_waveform(SAMPLE_RATE, samples)
-                    while loose.is_ready(loose_stream):
-                        loose.decode_stream(loose_stream)
-                        if r := loose.get_result(loose_stream):
-                            self.log(f"[调试] 灵敏模式检测到：{r}（如果正式检测没反应，把 wake_threshold 调小）")
-                            loose.reset_stream(loose_stream)
-                stream.accept_waveform(SAMPLE_RATE, samples)
-                hit = None
-                while kws.is_ready(stream):
-                    kws.decode_stream(stream)
-                    if result := kws.get_result(stream):
-                        hit = result
-                        kws.reset_stream(stream)
-                if not hit:
+                event = detector.feed(samples, rms(raw))
+                if event is None:
                     continue
-                self.log(f"听到唤醒词：{hit}")
+                kind, label, text = event
+                if kind == "rejected":
+                    if debug:
+                        self.log(f"[调试] 差一点：二次确认听到的是“{text}”，不算唤醒")
+                    continue
+                if kind == "near":
+                    if debug:
+                        self.log(f"[调试] 差一点：{label}（把 wake_threshold 调小，或打开 wake_verify）")
+                    continue
+                how = "，二次确认通过" if kind == "verified" else ""
+                self.log(f"听到唤醒词：{label}{how}")
                 # 取较安静的那部分当作环境噪音（说话之间总有停顿）
                 noise = float(np.percentile(levels, 15)) if levels else 0.0
                 self._record(chunks, noise, agc.gain if agc else 1.0)
                 # 录完后清掉检测器里残留的声音，避免把刚才的话又当成唤醒词
-                stream = kws.create_stream()
+                detector.reset()
                 _drain(chunks)
 
     def _record(self, chunks: queue.Queue, noise: float, gain: float):
@@ -279,29 +423,31 @@ def _drain(q: queue.Queue):
 
 # ---------------------------------------------------------------- 测试模式
 def test_mode():
-    """python wakeword.py：实时显示麦克风音量和唤醒检测结果，用来调 wake_threshold。"""
+    """python wakeword.py：实时显示麦克风音量和唤醒检测结果，用来调参数。"""
     import sys
 
-    from voice_claude import load_config
+    from voice_claude import Transcriber, load_config
 
     if sys.stdout:
         sys.stdout.reconfigure(encoding="utf-8")
     cfg = load_config()
     ensure_model()
-    th = cfg["wake_threshold"]
-    use_var = cfg.get("wake_variants", True)
-    main = make_spotter(write_keywords(cfg["wake_words"], cfg["wake_score"], th, use_var, "keywords.txt"))
-    loose = make_spotter(write_keywords(cfg["wake_words"], cfg["wake_score"], 0.05, use_var, "keywords_test.txt"))
-    s_main, s_loose = main.create_stream(), loose.create_stream()
+    verify = None
+    if cfg.get("wake_verify", True):
+        tr = Transcriber(cfg)
+        verify = lambda audio: tr.verify_wake(audio, cfg["wake_words"])  # noqa: E731
+    detector = Detector(cfg, verify=verify, loose=True)
     device = resolve_device(cfg.get("input_device"))
     agc = AutoGain(max_gain=cfg["max_gain"]) if cfg.get("auto_gain", True) else None
     print(f"麦克风：{device_name(device)}（可以在 config.toml 的 input_device 里换，list_mics.bat 列出所有麦克风）")
     print(f"自动放大：{'开，最多 %d 倍' % cfg['max_gain'] if agc else '关'}")
-    print(f"唤醒词：{cfg['wake_words']}，当前 wake_threshold = {th}")
-    print("对着麦克风说唤醒词试试。按 Ctrl+C 结束。\n")
+    print(f"唤醒词：{cfg['wake_words']}，wake_threshold = {cfg['wake_threshold']}，"
+          f"二次确认：{'开' if verify else '关'}")
+    print("对着麦克风说唤醒词试试，每次之间停一两秒。按 Ctrl+C 结束。\n")
     chunks: queue.Queue[np.ndarray] = queue.Queue()
     last_print = 0.0
     peak = 0.0
+    stats = collections.Counter()
     with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=CHUNK,
                         device=device, callback=lambda data, *_: chunks.put(data[:, 0].copy())):
         try:
@@ -310,22 +456,22 @@ def test_mode():
                     x = chunks.get(timeout=0.3)  # 带超时，Windows 上 Ctrl+C 才能生效
                 except queue.Empty:
                     continue
-                peak = max(peak, rms(x))
+                raw_level = rms(x)
+                peak = max(peak, raw_level)
                 if agc:
                     x = agc(x)
-                hits = []
-                for spotter, stream, tag in ((main, s_main, "main"), (loose, s_loose, "loose")):
-                    stream.accept_waveform(SAMPLE_RATE, x)
-                    while spotter.is_ready(stream):
-                        spotter.decode_stream(stream)
-                        if r := spotter.get_result(stream):
-                            hits.append((tag, r))
-                            spotter.reset_stream(stream)
-                for tag, r in hits:
-                    if tag == "main":
-                        print(f"\r✅ 唤醒成功：{r}" + " " * 40)
-                    elif not any(t == "main" for t, _ in hits):
-                        print(f"\r…差一点：{r}（把 wake_threshold 调小到 0.1~0.15 就能唤醒）" + " " * 10)
+                event = detector.feed(x, raw_level)
+                if event:
+                    kind, label, text = event
+                    stats[kind] += 1
+                    msg = {
+                        "strict": f"✅ 唤醒成功：{label}",
+                        "verified": f"✅ 唤醒成功（二次确认听到“{text}”）",
+                        "rejected": f"…差一点，但二次确认听到的是“{text}”，不算",
+                        "near": f"…差一点：{label}（打开 wake_verify 或把 wake_threshold 调小）",
+                    }[kind]
+                    print("\r" + msg + " " * 30)
+                    _drain(chunks)  # 二次确认期间攒下的声音不要了
                 now = time.monotonic()
                 if now - last_print > 0.3:
                     # 用对数刻度画音量条，很小的声音也能看出变化
@@ -336,7 +482,9 @@ def test_mode():
                     print(f"\r原始音量 {peak:.4f} {bar:<30}{gain}{level}   ", end="", flush=True)
                     peak, last_print = 0.0, now
         except KeyboardInterrupt:
-            print("\n结束。")
+            ok = stats["strict"] + stats["verified"]
+            print(f"\n结束。共唤醒 {ok} 次（直接 {stats['strict']} 次，二次确认 {stats['verified']} 次），"
+                  f"没通过确认 {stats['rejected']} 次。")
 
 
 def list_mode():
