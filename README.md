@@ -2,14 +2,15 @@
 
 一个后台常驻的小程序，配合 **Claude 桌面客户端**使用，用的是你自己的 Claude 订阅，不需要 API key。
 
-在任何窗口里**按住右 Ctrl 说话，松开后**，它会：
+在任何窗口里**按住右 Ctrl 说话**，或者**说一声 “Hey Claude”**，它会：
 
 ```
 本地语音识别成文字 → 切到 Claude 窗口 → 开一个新对话 → 粘贴并发送
 ```
 
 - **随时可用**：全局热键，正在用什么程序都不用管。
-- **两种按法**：按住说话、松开发送；或者轻按一次开始，说完再按一次结束（适合长问题）。录音中按 `Esc` 取消。
+- **唤醒词**：说 “Hey Claude”，听到“嘀”一声后说问题，说完停顿一秒就自动发送。完全在本机识别，CPU 占用很低。
+- **热键**：按住说话、松开发送；或者轻按一次开始，说完再按一次结束（适合长问题）。录音中按 `Esc` 取消。
 - **托盘图标**：任务栏右下角的麦克风图标显示状态，右键可以切换设置、退出。
 - **后台静默运行、开机自启**：没有黑色命令行窗口。
 - **录音不上传**：语音识别在本机运行（faster-whisper），只有识别出的文字会发给 Claude。
@@ -41,9 +42,11 @@ pip install -r requirements.txt
 
 | 操作 | 效果 |
 |---|---|
+| 说 **Hey Claude**，听到“嘀”后说问题，说完停顿一下 | 自动识别后发给 Claude |
+| 唤醒后想马上结束 | 按一下 **右 Ctrl** |
 | 按住 **右 Ctrl** 说话，松开 | 识别后发给 Claude |
 | 轻按一次 **右 Ctrl**，说完再按一次 | 适合较长的问题 |
-| 录音中按 **Esc** | 取消这次录音 |
+| 录音中按 **Esc** | 取消这次录音（热键和唤醒词都适用） |
 
 听到“嘀↑”表示开始录音，“嘀↓”表示录音结束。托盘图标的颜色：
 
@@ -56,7 +59,8 @@ pip install -r requirements.txt
 
 右键托盘图标（如果看不到，点任务栏右下角的 `^`）：
 
-- **启用热键**：临时关掉热键，比如玩游戏时。
+- **启用热键和唤醒词**：临时全部关掉，比如开会或玩游戏时。
+- **唤醒词：Hey Claude**：单独开关唤醒词，热键照常可用。
 - **发送到 Claude 桌面版 / 输入到当前窗口**：选择文字发到哪里。
 - **每次提问开新对话**：打开时，每个问题都会在 Claude 的普通对话里新开一个；关掉则接着当前对话问。
 - **自动发送**：关掉后只粘贴不发送，你检查一下再自己按回车。
@@ -71,6 +75,8 @@ pip install -r requirements.txt
 - `hotkey`：换热键，比如 `alt_r`、`f8`、`caps_lock`。
 - `language = "zh"`：只说中文时填上，识别更快更稳。
 - `whisper_model`：电脑慢就改 `base`，想更准改 `medium`。
+- `wake_words`：换唤醒词，中英文都可以，比如 `["HEY CLAUDE", "你好克劳德"]`，不需要训练。
+- `wake_threshold`：叫不醒就调小（比如 0.15），经常误触发就调大（比如 0.35）。
 - `new_chat_keys`：开新对话用的快捷键。默认先按 `Ctrl+1` 切到“对话”页，再按 `Ctrl+N` 新建对话。
 - `new_chat_wait`：新对话页面打开要等几秒，如果第一个字没打进去就调大。
 
@@ -78,6 +84,8 @@ pip install -r requirements.txt
 
 - **按热键没反应**：如果前台是“以管理员身份运行”的程序，普通权限收不到按键。可以右键 `start_background.bat` 用管理员身份运行。
 - **文字没进输入框**：开新对话时 Claude 会自动把光标放进输入框；如果没有，把 `new_chat_wait` 调大一点。不开新对话时，可以设 `click_composer = true`。
+- **唤醒后录个不停**：周围比较吵时，把 `wake_min_level` 调大一点（比如 0.02）。也可以随时按右 Ctrl 结束。
+- **说完问题前就被截断**：把 `wake_silence` 调大一点（比如 1.5）。
 - **识别成繁体**：设 `language = "zh"`。
 - **找不到 Claude**：在 `config.toml` 里把 `claude_path` 填成 `claude.exe` 的完整路径。
 - **有 NVIDIA 显卡但提示缺少 cublas / CUDA 运行库**：程序会自动改用 CPU。想用显卡加速，需要按 [faster-whisper 的说明](https://github.com/SYSTRAN/faster-whisper#gpu)装好 CUDA 12 的 cuBLAS 和 cuDNN 9。CPU 用 small 模型一般也够快。
@@ -86,6 +94,7 @@ pip install -r requirements.txt
 ## 文件
 
 - `voice_claude.py`：主程序
+- `wakeword.py`：唤醒词（基于 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 的关键词检测）
 - `autostart.py`：开机自启的设置和取消
 - `config.example.toml`：设置模板（你的设置在 `config.toml`，不会被 `git pull` 覆盖）
 - `requirements.txt`：依赖

@@ -8,6 +8,8 @@
   灰色 = 等待中，红色 = 正在录音，橙色 = 正在识别，蓝色 = 正在发送。
 右键图标可以切换设置、设置开机自启、退出。
 
+唤醒词（默认开启）：说 “Hey Claude”，听到提示音后说问题，说完停顿一下就自动发送。
+
 热键（默认，可在 config.toml 或托盘菜单修改）：
   右 Ctrl   按住说话，松开发送；或轻按一次开始、再按一次结束
   Esc       录音中按下取消这次录音
@@ -75,6 +77,15 @@ DEFAULT_CONFIG = {
     "whisper_device": "auto",
     "language": "",
     "initial_prompt": "以下是普通话的句子，使用简体中文和标点。",
+    "wake_word": True,           # 说唤醒词开始提问
+    "wake_words": ["HEY CLAUDE"],
+    "wake_threshold": 0.25,      # 越小越容易唤醒（也越容易误触发）
+    "wake_score": 1.0,
+    "wake_silence": 1.0,         # 唤醒后停顿多少秒算说完
+    "wake_no_speech_timeout": 6.0,
+    "wake_max_seconds": 30,
+    "wake_noise_ratio": 3.0,
+    "wake_min_level": 0.01,
 }
 
 
@@ -364,7 +375,7 @@ class Typer:
 # ---------------------------------------------------------------- 托盘图标
 STATES = {
     "loading": ((150, 150, 150), "正在启动…"),
-    "idle": ((90, 90, 90), "等待中，按住热键说话"),
+    "idle": ((90, 90, 90), "等待中，按住热键或说唤醒词"),
     "paused": ((190, 190, 190), "热键已暂停"),
     "recording": ((220, 50, 47), "正在录音…"),
     "transcribing": ((230, 140, 20), "正在识别…"),
@@ -423,7 +434,9 @@ class Tray:
         menu = Menu(
             Item(lambda item: "状态：" + STATES[app.state][1], None, enabled=False),
             Menu.SEPARATOR,
-            Item("启用热键", lambda icon, item: app.toggle_paused(), checked=lambda item: not app.paused),
+            Item("启用热键和唤醒词", lambda icon, item: app.toggle_paused(), checked=lambda item: not app.paused),
+            Item(lambda item: "唤醒词：" + " / ".join(w.title() for w in cfg["wake_words"]),
+                 lambda icon, item: app.toggle_wake(), checked=checked("wake_word")),
             Item("发送到 Claude 桌面版", set_target("claude"), radio=True,
                  checked=lambda item: cfg["target"] == "claude"),
             Item("输入到当前窗口", set_target("active"), radio=True,
@@ -494,6 +507,7 @@ class App:
         self.jobs: queue.Queue[np.ndarray] = queue.Queue()
         self.lock = threading.Lock()
         self.listener: keyboard.Listener | None = None
+        self.wake = None
 
     def set_state(self, state: str):
         self.state = state
@@ -514,8 +528,57 @@ class App:
         self.paused = not self.paused
         if self.paused and self.recording:
             self.cancel_recording()
+        if self.paused and self.wake and self.wake.recording:
+            self.wake.cancel_now()
         if self.state in ("idle", "paused"):
             self.idle()
+
+    # ---- 唤醒词
+    def start_wake(self):
+        if self.wake and self.wake.is_alive():
+            return
+        from wakeword import WakeListener
+
+        self.wake = WakeListener(
+            self.cfg, on_wake=self.on_wake, on_audio=self.on_wake_audio,
+            on_cancel=self.on_wake_cancel, is_busy=self.busy,
+            log=lambda m: print(m),
+        )
+        self.wake.start()
+
+        def watch(w=self.wake):  # 启动失败时提醒
+            w.join()
+            if w.error:
+                self.tray.notify(f"唤醒词无法使用：{w.error}")
+        threading.Thread(target=watch, daemon=True).start()
+
+    def stop_wake(self):
+        if self.wake:
+            self.wake.stop()
+            self.wake = None
+
+    def toggle_wake(self):
+        self.set_option("wake_word", not self.cfg["wake_word"])
+        if self.transcribe is None:
+            return  # 还在加载，加载完会按设置启动
+        self.start_wake() if self.cfg["wake_word"] else self.stop_wake()
+
+    def busy(self) -> bool:
+        return self.paused or self.recording or self.state in ("loading", "transcribing", "sending")
+
+    def on_wake(self):
+        beep(BEEP_START)
+        self.set_state("recording")
+        print("\n🎙  唤醒了，正在听…", flush=True)
+
+    def on_wake_audio(self, audio):
+        beep(BEEP_STOP)
+        self.set_state("transcribing")
+        self.jobs.put(audio)
+
+    def on_wake_cancel(self):
+        beep(BEEP_CANCEL)
+        self.idle()
 
     # ---- 键盘事件（在 pynput 线程中，要尽快返回）
     def on_press(self, key):
@@ -526,13 +589,21 @@ class App:
                 self.key_down = True
                 self.tray.notify("语音识别模型还在加载，请稍等几秒")
             return
+        wake_rec = self.wake is not None and self.wake.recording
         if key == self.cancel_key:
+            if wake_rec:
+                self.wake.cancel_now()
+                return
             with self.lock:
                 if self.recording:
                     self.cancel_recording()
             return
         if key != self.hotkey or self.key_down:
             return  # 忽略按住时的自动重复
+        if wake_rec:  # 唤醒后录音中按热键：马上结束并发送
+            self.key_down = True
+            self.wake.finish_now()
+            return
         self.key_down = True
         self.press_time = time.monotonic()
         with self.lock:
@@ -594,6 +665,8 @@ class App:
             self.tray.notify(f"语音识别模型加载失败：{e}")
             return
         self.idle()
+        if self.cfg["wake_word"]:
+            self.start_wake()
         where = "Claude 桌面版" if self.typer.to_claude else "当前窗口"
         print(f"\n准备好了。按住【{self.cfg['hotkey']}】说话，松开后发到{where}；"
               f"轻按一次可持续录音，再按一次结束；录音时按【{self.cfg['cancel_key']}】取消。")
@@ -621,13 +694,14 @@ class App:
             except Exception as e:
                 self.tray.notify(f"出错：{e}")
             finally:
-                if not self.recording:
+                if not self.recording and not (self.wake and self.wake.recording):
                     self.idle()
 
     def quit(self):
         print("再见！")
         if self.listener:
             self.listener.stop()
+        self.stop_wake()
         self.jobs.put(None)
         self.tray.icon.stop()
 

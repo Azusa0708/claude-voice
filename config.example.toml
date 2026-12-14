@@ -7,6 +7,13 @@ hotkey = "ctrl_r"
 cancel_key = "esc"        # 录音中按下取消
 hold_threshold = 0.35     # 按住超过这么多秒算“按住说话”，否则算“轻按切换”
 
+# 唤醒词：说唤醒词，听到提示音后说问题，说完停顿一下就自动发送（第一次开启会下载约 33 MB 的模型）
+wake_word = true
+wake_words = ["HEY CLAUDE"]   # 可以写多个，中英文都行，比如 ["HEY CLAUDE", "你好克劳德"]
+wake_threshold = 0.25     # 越小越容易唤醒，也越容易误触发；叫不醒就调小，经常误触发就调大
+wake_silence = 1.0        # 唤醒后停顿多少秒算说完
+wake_min_level = 0.01     # 低于这个音量算安静；环境吵、总是录不停就调大
+
 # 发到哪里
 #   "claude"：自动切到 Claude 桌面版，粘贴并发送
 #   "active"：直接输入到当前窗口（比如终端里的 Claude Code、浏览器里的 claude.ai）

@@ -7,3 +7,6 @@ pystray>=0.19
 pillow>=10
 pywin32>=308; sys_platform == "win32"
 psutil>=6.0
+sherpa-onnx>=1.12
+sentencepiece
+pypinyin
