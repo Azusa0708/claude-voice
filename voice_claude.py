@@ -61,6 +61,8 @@ import pyperclip  # noqa: E402
 import sounddevice as sd  # noqa: E402
 from pynput import keyboard  # noqa: E402
 
+from audio import list_input_devices, normalize, resolve_device  # noqa: E402
+
 DEFAULT_CONFIG = {
     "hotkey": "ctrl_r",
     "cancel_key": "esc",
@@ -77,6 +79,9 @@ DEFAULT_CONFIG = {
     "whisper_device": "auto",
     "language": "",
     "initial_prompt": "以下是普通话的句子，使用简体中文和标点。",
+    "input_device": "",          # 空 = 系统默认麦克风；也可以填编号或名字的一部分
+    "auto_gain": True,           # 麦克风声音太小时自动放大
+    "max_gain": 200,
     "wake_word": True,           # 说唤醒词开始提问
     "wake_words": ["HEY CLAUDE"],
     "wake_threshold": 0.15,      # 越小越容易唤醒（也越容易误触发）
@@ -185,7 +190,8 @@ def beep(sound):
 
 # ---------------------------------------------------------------- 录音
 class Recorder:
-    def __init__(self):
+    def __init__(self, cfg):
+        self.cfg = cfg
         self.frames: list[np.ndarray] = []
         self.stream: sd.InputStream | None = None
 
@@ -193,6 +199,7 @@ class Recorder:
         self.frames = []
         self.stream = sd.InputStream(
             samplerate=SAMPLE_RATE, channels=1, dtype="float32",
+            device=resolve_device(self.cfg.get("input_device")),
             callback=lambda data, *_: self.frames.append(data.copy()),
         )
         self.stream.start()
@@ -442,6 +449,20 @@ class Tray:
         def set_target(value):
             return lambda icon, item: app.set_option("target", value)
 
+        def mic_items():
+            current = str(cfg.get("input_device") or "")
+
+            def choose(value):
+                return lambda icon, item: app.set_microphone(value)
+
+            yield Item("系统默认", choose(""), radio=True, checked=lambda item: current == "")
+            try:
+                devices = list_input_devices()
+            except Exception:
+                devices = []
+            for _, name in devices:
+                yield Item(name, choose(name), radio=True, checked=lambda item, n=name: current == n)
+
         def autostart_toggle(icon, item):
             import autostart
             try:
@@ -466,6 +487,7 @@ class Tray:
                  checked=lambda item: cfg["target"] == "claude"),
             Item("输入到当前窗口", set_target("active"), radio=True,
                  checked=lambda item: cfg["target"] == "active"),
+            Item("麦克风", Menu(mic_items)),
             Item("每次提问开新对话", toggle("new_chat"), checked=checked("new_chat")),
             Item("自动发送（关掉则只粘贴）", toggle("auto_send"), checked=checked("auto_send")),
             Menu.SEPARATOR,
@@ -525,7 +547,7 @@ class App:
         self.paused = False
         self.tray = Tray(self)
         self.typer = Typer(self.cfg)
-        self.recorder = Recorder()
+        self.recorder = Recorder(self.cfg)
         self.transcribe: Transcriber | None = None
         self.recording = False
         self.toggle_mode = False
@@ -583,6 +605,13 @@ class App:
         if self.wake:
             self.wake.stop()
             self.wake = None
+
+    def set_microphone(self, value: str):
+        self.set_option("input_device", value)
+        if self.wake:  # 唤醒词换用新的麦克风
+            self.stop_wake()
+            time.sleep(0.6)
+            self.start_wake()
 
     def toggle_wake(self):
         self.set_option("wake_word", not self.cfg["wake_word"])
@@ -706,6 +735,8 @@ class App:
             try:
                 self.set_state("transcribing")
                 t0 = time.monotonic()
+                if self.cfg["auto_gain"]:
+                    audio = normalize(audio)
                 text = self.transcribe(audio)
                 if not text:
                     self.tray.notify("没听清，请再说一次")

@@ -37,6 +37,7 @@ pip install -r requirements.txt
 | `start.bat` | 带命令行窗口启动，能看到识别结果和报错，排查问题时用 |
 | `start_debug.bat` | 同上，并且每 2 秒显示一次麦克风音量和唤醒词“差一点”的情况 |
 | `wake_test.bat` | 只测试唤醒词：实时显示音量，说唤醒词看能不能检测到 |
+| `list_mics.bat` | 列出电脑上所有麦克风 |
 
 程序同一时间只会运行一个，重复启动不会多开。第一次启动会下载语音识别模型（small 约 480 MB）。
 
@@ -63,6 +64,7 @@ pip install -r requirements.txt
 
 - **启用热键和唤醒词**：临时全部关掉，比如开会或玩游戏时。
 - **唤醒词：Hey Claude**：单独开关唤醒词，热键照常可用。
+- **麦克风**：选用哪个麦克风，默认跟随系统。
 - **发送到 Claude 桌面版 / 输入到当前窗口**：选择文字发到哪里。
 - **每次提问开新对话**：打开时，每个问题都会在 Claude 的普通对话里新开一个；关掉则接着当前对话问。
 - **自动发送**：关掉后只粘贴不发送，你检查一下再自己按回车。
@@ -87,7 +89,8 @@ pip install -r requirements.txt
 
 - **按热键没反应**：如果前台是“以管理员身份运行”的程序，普通权限收不到按键。可以右键 `start_background.bat` 用管理员身份运行。
 - **文字没进输入框**：开新对话时 Claude 会自动把光标放进输入框；如果没有，把 `new_chat_wait` 调大一点。不开新对话时，可以设 `click_composer = true`。
-- **唤醒不了**：先运行 `wake_test.bat`，说几次 “Hey Claude”。音量条不动说明麦克风没收到声音，检查 Windows 的默认麦克风；出现“差一点”就把 `config.toml` 里的 `wake_threshold` 调小（比如 0.1）。
+- **唤醒不了**：先运行 `wake_test.bat`，说几次 “Hey Claude”。音量条不动说明麦克风没收到声音，换一个麦克风试试（托盘菜单或 `input_device`）；出现“差一点”就把 `config.toml` 里的 `wake_threshold` 调小（比如 0.1）。
+- **麦克风声音很小**（比如 EarPods 在 Windows 上）：程序默认会自动放大（`auto_gain`，最多 `max_gain` 倍）。如果放大到 200 倍还是不行，可以把 `max_gain` 调到 500，或者换一个麦克风。
 - **唤醒后录个不停**：周围比较吵时，把 `wake_min_level` 调大一点（比如 0.02）。也可以随时按右 Ctrl 结束。
 - **说完问题前就被截断**：把 `wake_silence` 调大一点（比如 1.5）。
 - **识别成繁体**：设 `language = "zh"`。
@@ -98,6 +101,7 @@ pip install -r requirements.txt
 ## 文件
 
 - `voice_claude.py`：主程序
+- `audio.py`：选麦克风、自动放大音量
 - `wakeword.py`：唤醒词（基于 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 的关键词检测）
 - `autostart.py`：开机自启的设置和取消
 - `config.example.toml`：设置模板（你的设置在 `config.toml`，不会被 `git pull` 覆盖）

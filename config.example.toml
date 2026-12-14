@@ -7,6 +7,11 @@ hotkey = "ctrl_r"
 cancel_key = "esc"        # 录音中按下取消
 hold_threshold = 0.35     # 按住超过这么多秒算“按住说话”，否则算“轻按切换”
 
+# 麦克风
+input_device = ""         # 空 = 系统默认；也可以填编号或名字的一部分，比如 "EarPods"。list_mics.bat 能列出所有麦克风
+auto_gain = true          # 麦克风声音太小时自动放大（EarPods 这类耳机麦克风在 Windows 上通常很小声）
+max_gain = 200            # 最多放大多少倍
+
 # 唤醒词：说唤醒词，听到提示音后说问题，说完停顿一下就自动发送（第一次开启会下载约 33 MB 的模型）
 wake_word = true
 wake_words = ["HEY CLAUDE"]   # 可以写多个，中英文都行，比如 ["HEY CLAUDE", "你好克劳德"]

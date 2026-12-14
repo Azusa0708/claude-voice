@@ -21,6 +21,8 @@ from typing import Callable
 import numpy as np
 import sounddevice as sd
 
+from audio import AutoGain, device_name, resolve_device, rms
+
 HERE = Path(__file__).resolve().parent
 MODELS_DIR = HERE / "models"
 MODEL_NAME = "sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20"
@@ -171,30 +173,30 @@ class WakeListener(threading.Thread):
             frames, peak, last_report = 0, 0.0, time.monotonic()
         chunks: queue.Queue[np.ndarray] = queue.Queue()
         levels = collections.deque(maxlen=100)  # 最近 10 秒的音量，用来估计环境噪音
+        agc = AutoGain(max_gain=self.cfg["max_gain"]) if self.cfg.get("auto_gain", True) else None
+        device = resolve_device(self.cfg.get("input_device"))
 
         with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=CHUNK,
-                            callback=lambda data, *_: chunks.put(data[:, 0].copy())):
-            try:
-                mic = sd.query_devices(kind="input")["name"]
-            except Exception:
-                mic = "默认麦克风"
-            self.log(f"唤醒词已开启（{mic}）：说“{' / '.join(self.cfg['wake_words'])}”，听到提示音后提问。")
+                            device=device, callback=lambda data, *_: chunks.put(data[:, 0].copy())):
+            self.log(f"唤醒词已开启（{device_name(device)}）：说“{' / '.join(self.cfg['wake_words'])}”，听到提示音后提问。")
             while self.running:
                 try:
-                    samples = chunks.get(timeout=0.5)
+                    raw = chunks.get(timeout=0.5)
                 except queue.Empty:
                     continue
+                samples = agc(raw) if agc else raw
                 if debug:
                     frames += 1
-                    peak = max(peak, _rms(samples))
+                    peak = max(peak, rms(raw))
                     if time.monotonic() - last_report > 2:
-                        hint = "（麦克风几乎没声音！）" if peak < 0.003 else ""
+                        hint = "（麦克风几乎没声音！）" if peak < 0.0005 else ""
                         busy = "，主程序忙，暂停检测" if self.is_busy() else ""
-                        self.log(f"[调试] 2 秒内收到 {frames} 段音频，最大音量 {peak:.3f}{hint}{busy}")
+                        gain = f"，自动放大 {agc.gain:.0f} 倍" if agc else ""
+                        self.log(f"[调试] 2 秒内收到 {frames} 段音频，原始最大音量 {peak:.4f}{gain}{hint}{busy}")
                         frames, peak, last_report = 0, 0.0, time.monotonic()
                 if self.is_busy():
                     continue
-                levels.append(_rms(samples))
+                levels.append(rms(samples))
                 if debug:
                     loose_stream.accept_waveform(SAMPLE_RATE, samples)
                     while loose.is_ready(loose_stream):
@@ -214,12 +216,12 @@ class WakeListener(threading.Thread):
                 self.log(f"听到唤醒词：{hit}")
                 # 取较安静的那部分当作环境噪音（说话之间总有停顿）
                 noise = float(np.percentile(levels, 15)) if levels else 0.0
-                self._record(chunks, noise)
+                self._record(chunks, noise, agc.gain if agc else 1.0)
                 # 录完后清掉检测器里残留的声音，避免把刚才的话又当成唤醒词
                 stream = kws.create_stream()
                 _drain(chunks)
 
-    def _record(self, chunks: queue.Queue, noise: float):
+    def _record(self, chunks: queue.Queue, noise: float, gain: float):
         cfg = self.cfg
         self._finish.clear()
         self._cancel.clear()
@@ -244,8 +246,9 @@ class WakeListener(threading.Thread):
                 n += 1
                 if n <= skip:
                     continue
+                samples = np.clip(samples * gain, -1.0, 1.0)  # 录音期间固定用唤醒时的放大倍数
                 audio.append(samples)
-                if _rms(samples) > threshold:
+                if rms(samples) > threshold:
                     speech_chunks += 1
                     silent_chunks = 0
                 elif speech_chunks >= 2:
@@ -264,10 +267,6 @@ class WakeListener(threading.Thread):
             self.on_audio(np.concatenate(audio))
         finally:
             self.recording = False
-
-
-def _rms(x: np.ndarray) -> float:
-    return float(np.sqrt(np.mean(x * x))) if len(x) else 0.0
 
 
 def _drain(q: queue.Queue):
@@ -294,21 +293,26 @@ def test_mode():
     main = make_spotter(write_keywords(cfg["wake_words"], cfg["wake_score"], th, use_var, "keywords.txt"))
     loose = make_spotter(write_keywords(cfg["wake_words"], cfg["wake_score"], 0.05, use_var, "keywords_test.txt"))
     s_main, s_loose = main.create_stream(), loose.create_stream()
-    print(f"麦克风：{sd.query_devices(kind='input')['name']}")
+    device = resolve_device(cfg.get("input_device"))
+    agc = AutoGain(max_gain=cfg["max_gain"]) if cfg.get("auto_gain", True) else None
+    print(f"麦克风：{device_name(device)}（可以在 config.toml 的 input_device 里换，list_mics.bat 列出所有麦克风）")
+    print(f"自动放大：{'开，最多 %d 倍' % cfg['max_gain'] if agc else '关'}")
     print(f"唤醒词：{cfg['wake_words']}，当前 wake_threshold = {th}")
     print("对着麦克风说唤醒词试试。按 Ctrl+C 结束。\n")
     chunks: queue.Queue[np.ndarray] = queue.Queue()
     last_print = 0.0
     peak = 0.0
     with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=CHUNK,
-                        callback=lambda data, *_: chunks.put(data[:, 0].copy())):
+                        device=device, callback=lambda data, *_: chunks.put(data[:, 0].copy())):
         try:
             while True:
                 try:
                     x = chunks.get(timeout=0.3)  # 带超时，Windows 上 Ctrl+C 才能生效
                 except queue.Empty:
                     continue
-                peak = max(peak, _rms(x))
+                peak = max(peak, rms(x))
+                if agc:
+                    x = agc(x)
                 hits = []
                 for spotter, stream, tag in ((main, s_main, "main"), (loose, s_loose, "loose")):
                     stream.accept_waveform(SAMPLE_RATE, x)
@@ -324,13 +328,32 @@ def test_mode():
                         print(f"\r…差一点：{r}（把 wake_threshold 调小到 0.1~0.15 就能唤醒）" + " " * 10)
                 now = time.monotonic()
                 if now - last_print > 0.3:
-                    bar = "█" * min(40, int(peak * 400))
-                    level = "太小，靠近麦克风或调大输入音量" if peak < 0.005 else ""
-                    print(f"\r音量 {peak:.3f} {bar:<40} {level}", end="", flush=True)
+                    # 用对数刻度画音量条，很小的声音也能看出变化
+                    db = 20 * np.log10(max(peak, 1e-6))
+                    bar = "█" * max(0, min(30, int((db + 80) / 2)))
+                    gain = f" 放大{agc.gain:4.0f}倍" if agc else ""
+                    level = " 没有声音" if peak < 0.00005 else ""
+                    print(f"\r原始音量 {peak:.4f} {bar:<30}{gain}{level}   ", end="", flush=True)
                     peak, last_print = 0.0, now
         except KeyboardInterrupt:
             print("\n结束。")
 
 
+def list_mode():
+    import sys
+
+    from audio import list_input_devices
+
+    if sys.stdout:
+        sys.stdout.reconfigure(encoding="utf-8")
+    print("可用的麦克风（把编号或名字的一部分填到 config.toml 的 input_device 里，或在托盘菜单里选）：\n")
+    default = sd.default.device[0]
+    for i, name in list_input_devices():
+        print(f"  {i:3d}  {name}{'   ← 当前默认' if i == default else ''}")
+
+
 if __name__ == "__main__":
-    test_mode()
+    import sys
+
+    list_mode() if "--list" in sys.argv else test_mode()
+
